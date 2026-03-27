@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="ja"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>世界の幸せマップ｜地球家族から考える</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<style>
+  :root {
+    --bg: #faf9f6;
+    --bg2: #f2f0eb;
+    --card: #ffffff;
+    --text: #1a1a18;
+    --text2: #5f5e5a;
+    --border: rgba(0,0,0,0.1);
+    --accent: #1D9E75;
+    --accent2: #185FA5;
+    --accent3: #BA7517;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Hiragino Sans', 'Yu Gothic', sans-serif; background: var(--bg); color: var(--text); line-height: 1.7; }
+
+  /* NAV */
+  nav { background: var(--card); border-bottom: 0.5px solid var(--border); padding: 0 2rem; display: flex; align-items: center; gap: 2rem; position: sticky; top: 0; z-index: 100; height: 56px; }
+  nav .logo { font-size: 15px; font-weight: 500; color: var(--text); text-decoration: none; }
+  nav a { font-size: 13px; color: var(--text2); text-decoration: none; white-space: nowrap; }
+  nav a:hover { color: var(--text); }
+  nav .spacer { flex: 1; }
+
+  /* HERO */
+  .hero { padding: 4rem 2rem 3rem; max-width: 900px; margin: 0 auto; }
+  .hero-tag { font-size: 12px; font-weight: 500; color: var(--accent); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 1rem; }
+  .hero h1 { font-size: clamp(1.8rem, 4vw, 2.8rem); font-weight: 500; line-height: 1.3; margin-bottom: 1.25rem; }
+  .hero p { font-size: 16px; color: var(--text2); max-width: 640px; margin-bottom: 2rem; }
+  .book-cite { display: inline-flex; align-items: center; gap: 8px; background: var(--bg2); border: 0.5px solid var(--border); border-radius: 8px; padding: 10px 16px; font-size: 13px; color: var(--text2); }
+  .book-cite strong { color: var(--text); }
+
+  /* SECTION */
+  section { max-width: 960px; margin: 0 auto; padding: 3rem 2rem; }
+  section + section { border-top: 0.5px solid var(--border); }
+  .section-label { font-size: 11px; font-weight: 500; color: var(--text2); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 0.5rem; }
+  h2 { font-size: 1.5rem; font-weight: 500; margin-bottom: 1.25rem; }
+  h3 { font-size: 1.1rem; font-weight: 500; margin-bottom: 0.75rem; }
+
+  /* COUNTRY SELECTOR */
+  .country-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 2rem; }
+  .country-btn {
+    padding: 6px 14px; border-radius: 20px; border: 0.5px solid var(--border);
+    background: var(--card); font-size: 13px; cursor: pointer; color: var(--text2);
+    transition: all 0.15s;
+  }
+  .country-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .country-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+
+  /* COUNTRY CARD */
+  .country-display { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  @media (max-width: 640px) { .country-display { grid-template-columns: 1fr; } }
+
+  .info-card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 1.25rem; }
+  .info-card .card-title { font-size: 11px; font-weight: 500; color: var(--text2); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 1rem; }
+
+  .quote-block { background: var(--bg2); border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; padding: 1rem 1.25rem; font-size: 14px; color: var(--text); font-style: italic; line-height: 1.7; margin: 1rem 0; }
+  .quote-source { font-size: 12px; color: var(--text2); font-style: normal; margin-top: 6px; }
+
+  /* STAT ROW */
+  .stat-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 0.5px solid var(--border); font-size: 14px; }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-label { color: var(--text2); }
+  .stat-val { font-weight: 500; color: var(--text); }
+
+  /* RADAR / BAR */
+  .chart-wrap { position: relative; width: 100%; height: 280px; }
+
+  /* HAPPINESS BARS */
+  .hbar-wrap { margin: 1rem 0; }
+  .hbar-row { margin-bottom: 12px; }
+  .hbar-label { font-size: 13px; color: var(--text2); margin-bottom: 4px; display: flex; justify-content: space-between; }
+  .hbar-label span { font-weight: 500; color: var(--text); }
+  .hbar-track { height: 8px; background: var(--bg2); border-radius: 4px; overflow: hidden; }
+  .hbar-fill { height: 100%; border-radius: 4px; transition: width 0.5s ease; }
+
+  /* COMPARE */
+  .compare-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .compare-table th { text-align: left; padding: 8px 12px; font-size: 11px; font-weight: 500; color: var(--text2); letter-spacing: 0.06em; text-transform: uppercase; border-bottom: 0.5px solid var(--border); }
+  .compare-table td { padding: 10px 12px; border-bottom: 0.5px solid var(--border); vertical-align: top; }
+  .compare-table tr:last-child td { border-bottom: none; }
+  .compare-table tr:nth-child(even) td { background: var(--bg); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+
+  /* REFLECTION */
+  .reflection-card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 2rem; margin-top: 1.5rem; }
+  .insight-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin: 1.5rem 0; }
+  .insight-item { background: var(--bg2); border-radius: 8px; padding: 1rem 1.25rem; }
+  .insight-num { font-size: 2rem; font-weight: 500; color: var(--accent); }
+  .insight-text { font-size: 13px; color: var(--text2); margin-top: 4px; }
+
+  /* FOOTER */
+  footer { padding: 2rem; text-align: center; font-size: 12px; color: var(--text2); border-top: 0.5px solid var(--border); margin-top: 2rem; }
+
+  /* TABS */
+  .tabs { display: flex; gap: 4px; margin-bottom: 1.5rem; }
+  .tab-btn { padding: 8px 16px; border: 0.5px solid var(--border); border-radius: 8px; background: var(--bg2); font-size: 13px; cursor: pointer; color: var(--text2); }
+  .tab-btn.active { background: var(--text); color: var(--card); border-color: var(--text); }
+
+  /* COUNTRY NAME TAG */
+  .country-name-tag { display: flex; align-items: center; gap: 10px; margin-bottom: 1.5rem; }
+  .flag-circle { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 22px; border: 0.5px solid var(--border); background: var(--bg2); }
+  .c-name { font-size: 1.4rem; font-weight: 500; }
+  .c-region { font-size: 12px; color: var(--text2); margin-top: 2px; }
+</style>
+</head>
+<body id="artifacts-component-root-html" data-new-gr-c-s-check-loaded="14.1278.0" data-gr-ext-installed="">
+
+<nav>
+  <a class="logo" href="#">世界の幸せマップ</a>
+  <a href="#countries">各国を見る</a>
+  <a href="#compare">比較する</a>
+  <a href="#reflection">私の気づき</a>
+  <div class="spacer"></div>
+  <span style="font-size:12px;color:var(--text2);">地球家族（TOTO出版）をもとに</span>
+</nav>
+
+<div class="hero">
+  <div class="hero-tag">世界30カ国 × 幸せの価値観</div>
+  <h1>「幸せ」はどこから<br>生まれるのか？</h1>
+  <p>『地球家族 世界30か国のふつうの暮らし』（ピーター・メンツェル著）を読んで気づいたこと。豊かさと幸せは、必ずしも比例しない。</p>
+  <div class="book-cite">
+    <span style="font-size:18px">📚</span>
+    <div>
+      <strong>地球家族 世界30か国のふつうの暮らし</strong><br>
+      <span>マテリアルワールドプロジェクト／TOTO出版（1994年）</span>
+    </div>
+  </div>
+</div>
+
+<!-- COUNTRIES SECTION -->
+<section id="countries">
+  <div class="section-label">各国の幸せマップ</div>
+  <h2>国を選んで比べてみる</h2>
+  <div class="country-grid" id="countryBtns"><button class="country-btn">🇲🇱 マリ</button><button class="country-btn">🇿🇦 南アフリカ</button><button class="country-btn">🇪🇹 エチオピア</button><button class="country-btn">🇰🇼 クウェート</button><button class="country-btn">🇮🇶 イラク</button><button class="country-btn">🇮🇱 イスラエル</button><button class="country-btn">🇪🇸 スペイン</button><button class="country-btn">🇮🇹 イタリア</button><button class="country-btn">🇧🇦 ボスニア</button><button class="country-btn">🇦🇱 アルバニア</button><button class="country-btn">🇷🇺 ロシア</button><button class="country-btn">🇩🇪 ドイツ</button><button class="country-btn">🇮🇸 アイスランド</button><button class="country-btn">🇬🇧 イギリス</button><button class="country-btn">🇺🇸 アメリカ合衆国</button><button class="country-btn">🇦🇷 アルゼンチン</button><button class="country-btn">🇧🇷 ブラジル</button><button class="country-btn">🇭🇹 ハイチ</button><button class="country-btn">🇨🇺 キューバ</button><button class="country-btn active">🇬🇹 グアテマラ</button><button class="country-btn">🇲🇽 メキシコ</button><button class="country-btn">🇼🇸 西サモア</button><button class="country-btn">🇻🇳 ベトナム</button><button class="country-btn">🇹🇭 タイ</button><button class="country-btn">🇮🇳 インド</button><button class="country-btn">🇧🇹 ブータン</button><button class="country-btn">🇺🇿 ウズベキスタン</button><button class="country-btn">🇲🇳 モンゴル</button><button class="country-btn">🇨🇳 中国</button><button class="country-btn">🇯🇵 日本</button></div>
+
+  <div id="countryDisplay">
+    <div class="country-name-tag">
+      <div class="flag-circle" id="cflag">🇬🇹</div>
+      <div>
+        <div class="c-name" id="cname">グアテマラ</div>
+        <div class="c-region" id="cregion">中央アメリカ</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn" onclick="showTab(&#39;profile&#39;)">プロフィール</button>
+      <button class="tab-btn active" onclick="showTab(&#39;happiness&#39;)">幸せの要素</button>
+      <button class="tab-btn" onclick="showTab(&#39;quote&#39;)">本からの引用</button>
+    </div>
+
+    <div id="tab-profile" class="country-display" style="display: none;">
+      <div class="info-card">
+        <div class="card-title">生活の実態</div>
+        <div id="profileStats"><div class="stat-row"><span class="stat-label">家族名</span><span class="stat-val">記載あり</span></div><div class="stat-row"><span class="stat-label">持ち物の特徴</span><span class="stat-val">驚くほど少ない</span></div><div class="stat-row"><span class="stat-label">住居</span><span class="stat-val">農村の簡素な家</span></div><div class="stat-row"><span class="stat-label">収入</span><span class="stat-val">非常に低い</span></div></div>
+      </div>
+      <div class="info-card">
+        <div class="card-title">家族の持ち物・暮らし</div>
+        <p id="profileDesc" style="font-size:14px;color:var(--text2);line-height:1.8;">「生きていることが成功の印」という言葉が印象的。物が少なくても尊厳を持って生きる姿。</p>
+      </div>
+    </div>
+
+    <div id="tab-happiness" style="">
+      <div class="info-card">
+        <div class="card-title">幸せの要素（5軸）</div>
+        <div class="hbar-wrap" id="happinessBars">
+    <div class="hbar-row">
+      <div class="hbar-label">物質的豊かさ <span>5</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:5%;background:#185FA5;"></div></div>
+    </div>
+  
+    <div class="hbar-row">
+      <div class="hbar-label">精神的豊かさ <span>78</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:78%;background:#1D9E75;"></div></div>
+    </div>
+  
+    <div class="hbar-row">
+      <div class="hbar-label">人とのつながり <span>90</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:90%;background:#D85A30;"></div></div>
+    </div>
+  
+    <div class="hbar-row">
+      <div class="hbar-label">自由 <span>55</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:55%;background:#BA7517;"></div></div>
+    </div>
+  
+    <div class="hbar-row">
+      <div class="hbar-label">安心・安全 <span>30</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:30%;background:#533AB7;"></div></div>
+    </div>
+  </div>
+        <div style="margin-top:1.25rem;padding-top:1rem;border-top:0.5px solid var(--border);">
+          <div style="font-size:12px;color:var(--text2);margin-bottom:6px;">幸せの中心にあるもの</div>
+          <div id="happinessCore" style="font-size:15px;font-weight:500;color:var(--text);">生きていること自体が幸せ</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-quote" style="display:none;">
+      <div class="info-card">
+        <div class="card-title">地球家族より</div>
+        <div id="quoteContent">
+    <div class="quote-block">生きていることが成功の印というグアテマラは驚くほど物が少ない。<div class="quote-source">出典：TOTO出版</div></div>
+  </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- COMPARE SECTION -->
+<section id="compare">
+  <div class="section-label">比較する</div>
+  <h2>全国を並べて見る</h2>
+  <p style="font-size:14px;color:var(--text2);margin-bottom:1.5rem;">「物質的豊かさ」と「幸せ感」は一致しているか？</p>
+  <div style="position:relative;width:100%;height:400px;">
+    <canvas id="compareChart" width="1792" height="800" style="display: block; box-sizing: border-box; height: 400px; width: 896px;"></canvas>
+  </div>
+  <div style="font-size:12px;color:var(--text2);margin-top:8px;text-align:center;">横軸：物質的豊かさ（推定）　縦軸：幸せ感・精神的豊かさ　円の大きさ：人とのつながり度</div>
+</section>
+
+<!-- COMPARE TABLE -->
+<section>
+  <div class="section-label">一覧比較</div>
+  <h2>30カ国の幸せ軸</h2>
+  <div style="overflow-x:auto;">
+    <table class="compare-table" id="compareTable"><thead><tr>
+    <th>国</th>
+    <th>物質的豊かさ</th><th>精神的豊かさ</th><th>人とのつながり</th><th>自由</th><th>安心・安全</th>
+    <th>幸せの中心</th>
+  </tr></thead>
+  <tbody><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇲🇱 マリ</td>
+    <td style="font-weight:500;color:#185FA5">5</td><td style="font-weight:500;color:#1D9E75">75</td><td style="font-weight:500;color:#D85A30">90</td><td style="font-weight:500;color:#BA7517">60</td><td style="font-weight:500;color:#533AB7">30</td>
+    <td style="font-size:12px;color:var(--text2);">家族・共同体とともに生きること</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#185FA5"></span>🇿🇦 南アフリカ</td>
+    <td style="font-weight:500;color:#185FA5">40</td><td style="font-weight:500;color:#1D9E75">55</td><td style="font-weight:500;color:#D85A30">70</td><td style="font-weight:500;color:#BA7517">45</td><td style="font-weight:500;color:#533AB7">40</td>
+    <td style="font-size:12px;color:var(--text2);">家族と自由への希望</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#639922"></span>🇪🇹 エチオピア</td>
+    <td style="font-weight:500;color:#185FA5">8</td><td style="font-weight:500;color:#1D9E75">70</td><td style="font-weight:500;color:#D85A30">88</td><td style="font-weight:500;color:#BA7517">50</td><td style="font-weight:500;color:#533AB7">25</td>
+    <td style="font-size:12px;color:var(--text2);">信仰と地域共同体</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#BA7517"></span>🇰🇼 クウェート</td>
+    <td style="font-weight:500;color:#185FA5">95</td><td style="font-weight:500;color:#1D9E75">55</td><td style="font-weight:500;color:#D85A30">65</td><td style="font-weight:500;color:#BA7517">50</td><td style="font-weight:500;color:#533AB7">75</td>
+    <td style="font-size:12px;color:var(--text2);">家族の名誉と富</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#BA7517"></span>🇮🇶 イラク</td>
+    <td style="font-weight:500;color:#185FA5">35</td><td style="font-weight:500;color:#1D9E75">50</td><td style="font-weight:500;color:#D85A30">75</td><td style="font-weight:500;color:#BA7517">30</td><td style="font-weight:500;color:#533AB7">25</td>
+    <td style="font-size:12px;color:var(--text2);">家族の安全と平和への願い</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#185FA5"></span>🇮🇱 イスラエル</td>
+    <td style="font-weight:500;color:#185FA5">65</td><td style="font-weight:500;color:#1D9E75">60</td><td style="font-weight:500;color:#D85A30">70</td><td style="font-weight:500;color:#BA7517">55</td><td style="font-weight:500;color:#533AB7">45</td>
+    <td style="font-size:12px;color:var(--text2);">信仰・民族のアイデンティティ</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇪🇸 スペイン</td>
+    <td style="font-weight:500;color:#185FA5">60</td><td style="font-weight:500;color:#1D9E75">72</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">70</td><td style="font-weight:500;color:#533AB7">65</td>
+    <td style="font-size:12px;color:var(--text2);">家族・食・祝祭</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#639922"></span>🇮🇹 イタリア</td>
+    <td style="font-weight:500;color:#185FA5">68</td><td style="font-weight:500;color:#1D9E75">74</td><td style="font-weight:500;color:#D85A30">82</td><td style="font-weight:500;color:#BA7517">72</td><td style="font-weight:500;color:#533AB7">65</td>
+    <td style="font-size:12px;color:var(--text2);">美・食・家族</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#888780"></span>🇧🇦 ボスニア</td>
+    <td style="font-weight:500;color:#185FA5">15</td><td style="font-weight:500;color:#1D9E75">40</td><td style="font-weight:500;color:#D85A30">80</td><td style="font-weight:500;color:#BA7517">20</td><td style="font-weight:500;color:#533AB7">10</td>
+    <td style="font-size:12px;color:var(--text2);">生き延びること、家族の命</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇦🇱 アルバニア</td>
+    <td style="font-weight:500;color:#185FA5">10</td><td style="font-weight:500;color:#1D9E75">60</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">45</td><td style="font-weight:500;color:#533AB7">35</td>
+    <td style="font-size:12px;color:var(--text2);">日々の暮らしを続けること</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#888780"></span>🇷🇺 ロシア</td>
+    <td style="font-weight:500;color:#185FA5">38</td><td style="font-weight:500;color:#1D9E75">42</td><td style="font-weight:500;color:#D85A30">60</td><td style="font-weight:500;color:#BA7517">35</td><td style="font-weight:500;color:#533AB7">25</td>
+    <td style="font-size:12px;color:var(--text2);">生存と家族の安全</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#185FA5"></span>🇩🇪 ドイツ</td>
+    <td style="font-weight:500;color:#185FA5">80</td><td style="font-weight:500;color:#1D9E75">55</td><td style="font-weight:500;color:#D85A30">62</td><td style="font-weight:500;color:#BA7517">78</td><td style="font-weight:500;color:#533AB7">72</td>
+    <td style="font-size:12px;color:var(--text2);">環境・社会への責任感</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇮🇸 アイスランド</td>
+    <td style="font-weight:500;color:#185FA5">88</td><td style="font-weight:500;color:#1D9E75">85</td><td style="font-weight:500;color:#D85A30">75</td><td style="font-weight:500;color:#BA7517">92</td><td style="font-weight:500;color:#533AB7">90</td>
+    <td style="font-size:12px;color:var(--text2);">自然・今を楽しむこと</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#185FA5"></span>🇬🇧 イギリス</td>
+    <td style="font-weight:500;color:#185FA5">75</td><td style="font-weight:500;color:#1D9E75">62</td><td style="font-weight:500;color:#D85A30">60</td><td style="font-weight:500;color:#BA7517">72</td><td style="font-weight:500;color:#533AB7">72</td>
+    <td style="font-size:12px;color:var(--text2);">プライバシーと個人の自立</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇺🇸 アメリカ合衆国</td>
+    <td style="font-weight:500;color:#185FA5">90</td><td style="font-weight:500;color:#1D9E75">52</td><td style="font-weight:500;color:#D85A30">55</td><td style="font-weight:500;color:#BA7517">85</td><td style="font-weight:500;color:#533AB7">70</td>
+    <td style="font-size:12px;color:var(--text2);">信仰・個人の成功</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇦🇷 アルゼンチン</td>
+    <td style="font-weight:500;color:#185FA5">45</td><td style="font-weight:500;color:#1D9E75">68</td><td style="font-weight:500;color:#D85A30">82</td><td style="font-weight:500;color:#BA7517">62</td><td style="font-weight:500;color:#533AB7">45</td>
+    <td style="font-size:12px;color:var(--text2);">家族・情熱・音楽</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#639922"></span>🇧🇷 ブラジル</td>
+    <td style="font-weight:500;color:#185FA5">42</td><td style="font-weight:500;color:#1D9E75">72</td><td style="font-weight:500;color:#D85A30">88</td><td style="font-weight:500;color:#BA7517">65</td><td style="font-weight:500;color:#533AB7">40</td>
+    <td style="font-size:12px;color:var(--text2);">共に祝い、共に生きること</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇭🇹 ハイチ</td>
+    <td style="font-weight:500;color:#185FA5">8</td><td style="font-weight:500;color:#1D9E75">55</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">40</td><td style="font-weight:500;color:#533AB7">20</td>
+    <td style="font-size:12px;color:var(--text2);">信仰・コミュニティ</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#BA7517"></span>🇨🇺 キューバ</td>
+    <td style="font-weight:500;color:#185FA5">22</td><td style="font-weight:500;color:#1D9E75">70</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">35</td><td style="font-weight:500;color:#533AB7">60</td>
+    <td style="font-size:12px;color:var(--text2);">音楽・連帯・プライド</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇬🇹 グアテマラ</td>
+    <td style="font-weight:500;color:#185FA5">5</td><td style="font-weight:500;color:#1D9E75">78</td><td style="font-weight:500;color:#D85A30">90</td><td style="font-weight:500;color:#BA7517">55</td><td style="font-weight:500;color:#533AB7">30</td>
+    <td style="font-size:12px;color:var(--text2);">生きていること自体が幸せ</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇲🇽 メキシコ</td>
+    <td style="font-weight:500;color:#185FA5">40</td><td style="font-weight:500;color:#1D9E75">70</td><td style="font-weight:500;color:#D85A30">88</td><td style="font-weight:500;color:#BA7517">58</td><td style="font-weight:500;color:#533AB7">45</td>
+    <td style="font-size:12px;color:var(--text2);">家族・祭り・食</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇼🇸 西サモア</td>
+    <td style="font-weight:500;color:#185FA5">15</td><td style="font-weight:500;color:#1D9E75">80</td><td style="font-weight:500;color:#D85A30">92</td><td style="font-weight:500;color:#BA7517">70</td><td style="font-weight:500;color:#533AB7">65</td>
+    <td style="font-size:12px;color:var(--text2);">自然・共同体・のんびり生きること</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#639922"></span>🇻🇳 ベトナム</td>
+    <td style="font-weight:500;color:#185FA5">25</td><td style="font-weight:500;color:#1D9E75">65</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">48</td><td style="font-weight:500;color:#533AB7">55</td>
+    <td style="font-size:12px;color:var(--text2);">家族の絆・将来への希望</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#BA7517"></span>🇹🇭 タイ</td>
+    <td style="font-weight:500;color:#185FA5">42</td><td style="font-weight:500;color:#1D9E75">78</td><td style="font-weight:500;color:#D85A30">80</td><td style="font-weight:500;color:#BA7517">65</td><td style="font-weight:500;color:#533AB7">62</td>
+    <td style="font-size:12px;color:var(--text2);">仏教・笑顔・今を生きる</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇮🇳 インド</td>
+    <td style="font-weight:500;color:#185FA5">20</td><td style="font-weight:500;color:#1D9E75">72</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">50</td><td style="font-weight:500;color:#533AB7">40</td>
+    <td style="font-size:12px;color:var(--text2);">信仰・カルマ・家族</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#1D9E75"></span>🇧🇹 ブータン</td>
+    <td style="font-weight:500;color:#185FA5">15</td><td style="font-weight:500;color:#1D9E75">88</td><td style="font-weight:500;color:#D85A30">85</td><td style="font-weight:500;color:#BA7517">60</td><td style="font-weight:500;color:#533AB7">55</td>
+    <td style="font-size:12px;color:var(--text2);">仏教・自然・精神的充足</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#BA7517"></span>🇺🇿 ウズベキスタン</td>
+    <td style="font-weight:500;color:#185FA5">35</td><td style="font-weight:500;color:#1D9E75">65</td><td style="font-weight:500;color:#D85A30">88</td><td style="font-weight:500;color:#BA7517">40</td><td style="font-weight:500;color:#533AB7">55</td>
+    <td style="font-size:12px;color:var(--text2);">おもてなし・家族・伝統</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#888780"></span>🇲🇳 モンゴル</td>
+    <td style="font-weight:500;color:#185FA5">18</td><td style="font-weight:500;color:#1D9E75">75</td><td style="font-weight:500;color:#D85A30">80</td><td style="font-weight:500;color:#BA7517">85</td><td style="font-weight:500;color:#533AB7">50</td>
+    <td style="font-size:12px;color:var(--text2);">大自然・遊牧の自由</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#D85A30"></span>🇨🇳 中国</td>
+    <td style="font-weight:500;color:#185FA5">38</td><td style="font-weight:500;color:#1D9E75">58</td><td style="font-weight:500;color:#D85A30">72</td><td style="font-weight:500;color:#BA7517">38</td><td style="font-weight:500;color:#533AB7">55</td>
+    <td style="font-size:12px;color:var(--text2);">家族の繁栄・将来の安定</td>
+  </tr><tr>
+    <td><span class="dot" style="background:#533AB7"></span>🇯🇵 日本</td>
+    <td style="font-weight:500;color:#185FA5">92</td><td style="font-weight:500;color:#1D9E75">48</td><td style="font-weight:500;color:#D85A30">45</td><td style="font-weight:500;color:#BA7517">62</td><td style="font-weight:500;color:#533AB7">80</td>
+    <td style="font-size:12px;color:var(--text2);">仕事・安定・便利さ</td>
+  </tr></tbody></table>
+  </div>
+</section>
+
+<!-- REFLECTION -->
+<section id="reflection">
+  <div class="section-label">私の気づき</div>
+  <h2>読んで感じたこと</h2>
+  <div class="reflection-card">
+    <h3>この本が教えてくれたこと</h3>
+    <div class="insight-grid">
+      <div class="insight-item">
+        <div class="insight-num">01</div>
+        <div style="font-size:14px;font-weight:500;margin:6px 0;">物＝幸せではない</div>
+        <div class="insight-text">マリのナトマ家は鍋と自転車しか持たないが、日本のウキタ家より笑顔で写っている写真がある。持ち物の量と幸せ感は比例しない。</div>
+      </div>
+      <div class="insight-item">
+        <div class="insight-num">02</div>
+        <div style="font-size:14px;font-weight:500;margin:6px 0;">つながりが幸せをつくる</div>
+        <div class="insight-text">物が少ない国ほど、家族・地域のつながりが強い。ブータンやグアテマラでは「生きていること」自体が幸せの証。</div>
+      </div>
+      <div class="insight-item">
+        <div class="insight-num">03</div>
+        <div style="font-size:14px;font-weight:500;margin:6px 0;">信仰・自然との共存</div>
+        <div class="insight-text">インドでは「2週間食べられなくても全て神様が決めること」。外からは貧困に見えても、本人の幸せの軸が違う。</div>
+      </div>
+      <div class="insight-item">
+        <div class="insight-num">04</div>
+        <div style="font-size:14px;font-weight:500;margin:6px 0;">先進国の不安</div>
+        <div class="insight-text">ドイツは「環境問題や人口問題で子供の未来が不安」、アメリカは「物質文明の中で信仰に慰めを求める」。豊かさは新しい不安を生む。</div>
+      </div>
+    </div>
+    <div class="quote-block" style="margin-top:1.5rem;">
+      ものが少ないけれど幸せそうな笑顔で写っている世界の国々の家族を見ると、もの多さと幸せは必ずしも比例しないという事実を突きつけられているような気がします。
+      <div class="quote-source">— 地球家族 TOTO出版 書評より</div>
+    </div>
+
+    <h3 style="margin-top:2rem;">私が考える「幸せ」の定義</h3>
+    <p style="font-size:15px;color:var(--text2);margin:0.75rem 0 1rem;line-height:1.8;">
+      この本を読んで、私は「幸せのハードルが低い」自分の性格が、実は強みなのかもしれないと思った。
+      グアテマラは「生きていることが成功の印」という。私が目指したいのは、そのような価値観を<strong style="font-weight:500;color:var(--text)">否定せず、対等に理解できる人</strong>になること。
+      先進国の「普通」を押しつけるのではなく、それぞれの地域の「幸せの軸」を尊重しながら、
+      足りない部分をともに考えていける関わり方がしたい。
+    </p>
+
+    <div style="background:var(--bg2);border-radius:8px;padding:1.25rem 1.5rem;margin-top:1rem;">
+      <div style="font-size:12px;font-weight:500;color:var(--text2);letter-spacing:0.06em;text-transform:uppercase;margin-bottom:8px;">私の問い</div>
+      <ul style="font-size:14px;color:var(--text);line-height:2;list-style:none;padding:0;">
+        <li>→ なぜ同じ地球で、これほど生活環境に差が生まれるのか？</li>
+        <li>→ 「豊かにする」ことは、本当にその国の人の幸せになるのか？</li>
+        <li>→ 私は対等な立場で、誰かの「幸せ」に関われるのか？</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer>
+  『地球家族 世界30か国のふつうの暮らし』（マテリアルワールドプロジェクト著、TOTO出版、1994年）をもとに作成。<br>
+  データは1994年時点のもの。現在の状況とは異なる場合があります。
+</footer>
+
+<script>
+const countries = [
+  { name:"マリ", flag:"🇲🇱", region:"西アフリカ", color:"#1D9E75",
+    stats:[["家族名","ナトマ家"],["持ち物の特徴","自転車1台、調理器具、ベッドと椅子のみ"],["住居","屋上を住居として利用"],["収入","極めて低い"]],
+    desc:"表紙にも登場するマリのナトマ家。家財道具のほぼ全てが「食べる道具」と「寝る道具」。それだけの道具で人間は生きられると示している。",
+    happiness:{物質的豊かさ:5,精神的豊かさ:75,人とのつながり:90,自由:60,安心・安全:30},
+    core:"家族・共同体とともに生きること",
+    quotes:[{text:"表紙にもなっているマリのナトマ家には使い古した自転車が１台と粗末な食器しかなく…カメラマンが日常に肉薄して撮影した写真が示すコントラストは、かなり衝撃的です。",src:"読者レビュー（紀伊國屋書店）"}]
+  },
+  { name:"南アフリカ", flag:"🇿🇦", region:"南アフリカ", color:"#185FA5",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","郊外住宅"],["収入","中間層"]],
+    desc:"アパルトヘイト廃止直後の南アフリカを記録。経済格差と人種問題が家族の暮らしに色濃く反映されている。",
+    happiness:{物質的豊かさ:40,精神的豊かさ:55,人とのつながり:70,自由:45,安心・安全:40},
+    core:"家族と自由への希望",
+    quotes:[{text:"収入だけでは生活の豊かさは決まらないなと思った。",src:"読者レビュー（紀伊國屋書店）"}]
+  },
+  { name:"エチオピア", flag:"🇪🇹", region:"東アフリカ", color:"#639922",
+    stats:[["家族名","記載あり"],["持ち物の特徴","非常に少ない"],["住居","伝統的な住居"],["収入","最貧困層"]],
+    desc:"伝統文化と信仰が生活の中心。物質的には最も貧しい国のひとつながら、地域社会のつながりは非常に強い。",
+    happiness:{物質的豊かさ:8,精神的豊かさ:70,人とのつながり:88,自由:50,安心・安全:25},
+    core:"信仰と地域共同体",
+    quotes:[{text:"貧しくても豊かでも家族が一緒にいればそこには笑顔がある。",src:"読者レビュー（HMV Books）"}]
+  },
+  { name:"クウェート", flag:"🇰🇼", region:"中東", color:"#BA7517",
+    stats:[["家族名","アブドゥラ家"],["持ち物の特徴","ベンツを含む新車4台、24人用ソファ"],["住居","大邸宅"],["収入","非常に高い（石油収入）"]],
+    desc:"石油富国クウェートの中流家庭。召使を持ち、高級車4台。同じ「中流」でもスケールが全く違う。",
+    happiness:{物質的豊かさ:95,精神的豊かさ:55,人とのつながり:65,自由:50,安心・安全:75},
+    core:"家族の名誉と富",
+    quotes:[{text:"高級車を４台もつクウェート。召使がいて、高級車を何台も持っている家庭もその国では平均なのです。",src:"TOTO出版・七ネット書評"}]
+  },
+  { name:"イラク", flag:"🇮🇶", region:"中東", color:"#BA7517",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","都市部の住宅"],["収入","中間層"]],
+    desc:"湾岸戦争後の緊張下に生きるイラクの家族。政治的不安定さの中でも家族の絆を大切にしている。",
+    happiness:{物質的豊かさ:35,精神的豊かさ:50,人とのつながり:75,自由:30,安心・安全:25},
+    core:"家族の安全と平和への願い",
+    quotes:[{text:"物のあるなし、多い少ないと、幸福は関係が無いだろう。",src:"読者レビュー（紀伊國屋書店）"}]
+  },
+  { name:"イスラエル", flag:"🇮🇱", region:"中東", color:"#185FA5",
+    stats:[["家族名","記載あり"],["持ち物の特徴","西洋的な生活スタイル"],["住居","一般的な住宅"],["収入","中〜高"]],
+    desc:"複雑な政治状況の中で生きるイスラエルの家族。信仰と近代生活が混在する暮らし。",
+    happiness:{物質的豊かさ:65,精神的豊かさ:60,人とのつながり:70,自由:55,安心・安全:45},
+    core:"信仰・民族のアイデンティティ",
+    quotes:[{text:"世界に目を向け、多様性を目の当たりにすると、自分がいかに特定の価値観の中で暮らしているんだなということが実感できる。",src:"読者レビュー（ブックオフ）"}]
+  },
+  { name:"スペイン", flag:"🇪🇸", region:"南ヨーロッパ", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","アパートまたは一戸建て"],["収入","中間層"]],
+    desc:"家族の絆が強く、食事と祭りが生活の中心。物質的には中程度だが、生活の質を大切にする文化。",
+    happiness:{物質的豊かさ:60,精神的豊かさ:72,人とのつながり:85,自由:70,安心・安全:65},
+    core:"家族・食・祝祭",
+    quotes:[{text:"住まい、モノ、家族、暮らし。地球のリアルな「今」がわかる。",src:"TOTO出版"}]
+  },
+  { name:"イタリア", flag:"🇮🇹", region:"南ヨーロッパ", color:"#639922",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中〜高"],["住居","歴史的な建物も多い"],["収入","中〜高"]],
+    desc:"デザインと食文化を誇るイタリア。古い家具を大切に使う文化が根付いており、モノへの愛着が強い。",
+    happiness:{物質的豊かさ:68,精神的豊かさ:74,人とのつながり:82,自由:72,安心・安全:65},
+    core:"美・食・家族",
+    quotes:[{text:"古い家具を大切に使っている国。見ていて新しい発見だらけです。",src:"七ネットショッピング書評"}]
+  },
+  { name:"ボスニア", flag:"🇧🇦", region:"東ヨーロッパ", color:"#888780",
+    stats:[["家族名","デミロヴィック家"],["持ち物の特徴","砲弾で崩れたバルコニー"],["住居","内戦で損傷した住宅"],["収入","低い（戦争の影響）"]],
+    desc:"内戦のさなかに取材されたボスニアの家族。バルコニーは砲弾で崩れかけているが、それでも生き続ける。最も衝撃的なページのひとつ。",
+    happiness:{物質的豊かさ:15,精神的豊かさ:40,人とのつながり:80,自由:20,安心・安全:10},
+    core:"生き延びること、家族の命",
+    quotes:[{text:"ボスニアのデミロヴィック家のバルコニーは砲弾を受けて崩れかけ…コントラストは、かなり衝撃的です。",src:"読者レビュー（紀伊國屋書店）"}]
+  },
+  { name:"アルバニア", flag:"🇦🇱", region:"東ヨーロッパ", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","ロバ1頭のみで水汲み"],["住居","農村の簡素な家"],["収入","非常に低い"]],
+    desc:"ロバ1頭しか持たず、毎日40分かけて水を汲みに行く。ヨーロッパの中で最も物質的に貧しい暮らし。",
+    happiness:{物質的豊かさ:10,精神的豊かさ:60,人とのつながり:85,自由:45,安心・安全:35},
+    core:"日々の暮らしを続けること",
+    quotes:[{text:"１頭のロバしかもたず毎日４０分かけて水をくみに行くアルバニア。",src:"TOTO出版"}]
+  },
+  { name:"ロシア", flag:"🇷🇺", region:"東欧・北アジア", color:"#888780",
+    stats:[["家族名","記載あり（取材中に死亡）"],["持ち物の特徴","中程度"],["住居","集合住宅"],["収入","中間層（ソ連崩壊直後）"]],
+    desc:"衝撃的なエピソードとして、取材中にロシアの家族が殺されたという記録がある。激動の時代の生活を映す。",
+    happiness:{物質的豊かさ:38,精神的豊かさ:42,人とのつながり:60,自由:35,安心・安全:25},
+    core:"生存と家族の安全",
+    quotes:[{text:"ロシアの家族は取材の間に殺されたとあって、衝撃。",src:"読者レビュー（ブックオフ）"}]
+  },
+  { name:"ドイツ", flag:"🇩🇪", region:"西ヨーロッパ", color:"#185FA5",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中〜高　整然と並ぶ"],["住居","一般的な一戸建て"],["収入","高い"]],
+    desc:"物質的には豊かだが「環境問題や人口問題で子供の未来が不安」と答えた。豊かさが次の不安を生む典型例。",
+    happiness:{物質的豊かさ:80,精神的豊かさ:55,人とのつながり:62,自由:78,安心・安全:72},
+    core:"環境・社会への責任感",
+    quotes:[{text:"環境や人口といった地球がかかえる問題を考えると子供の未来が不安だというドイツ。",src:"TOTO出版"}]
+  },
+  { name:"アイスランド", flag:"🇮🇸", region:"北ヨーロッパ", color:"#1D9E75",
+    stats:[["家族名","記載あり"],["持ち物の特徴","自家用飛行機2台、馬4頭"],["住居","広大な自然の中の農家"],["収入","非常に高い"]],
+    desc:"自家用飛行機2台と馬4頭を持ち「今日を楽しむ」という家族。豊かさと自然との共存を両立させた暮らし。",
+    happiness:{物質的豊かさ:88,精神的豊かさ:85,人とのつながり:75,自由:92,安心・安全:90},
+    core:"自然・今を楽しむこと",
+    quotes:[{text:"自家用飛行機２機と４頭の馬をもち今日を楽しむアイスランド。アイスランドはやはりとても美しい。",src:"読者レビュー（HMV Books）"}]
+  },
+  { name:"イギリス", flag:"🇬🇧", region:"西ヨーロッパ", color:"#185FA5",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中〜高"],["住居","一般的な住宅"],["収入","中〜高"]],
+    desc:"伝統と近代が混在する英国の家族。プラグマティックな幸せ観を持つ。",
+    happiness:{物質的豊かさ:75,精神的豊かさ:62,人とのつながり:60,自由:72,安心・安全:72},
+    core:"プライバシーと個人の自立",
+    quotes:[{text:"住まい、モノ、家族、暮らし。地球のリアルな「今」がわかる一冊。",src:"TOTO出版"}]
+  },
+  { name:"アメリカ合衆国", flag:"🇺🇸", region:"北アメリカ", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","非常に多い"],["住居","郊外の一戸建て"],["収入","高い"]],
+    desc:"物質文明の最先端にいながら「信仰生活に慰めを得ている」という。豊かさの中の精神的空白。",
+    happiness:{物質的豊かさ:90,精神的豊かさ:52,人とのつながり:55,自由:85,安心・安全:70},
+    core:"信仰・個人の成功",
+    quotes:[{text:"物質文明の先端で信仰生活になぐさめを得ているアメリカ。",src:"TOTO出版"}]
+  },
+  { name:"アルゼンチン", flag:"🇦🇷", region:"南アメリカ", color:"#1D9E75",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","一般住宅"],["収入","中間層"]],
+    desc:"情熱的な文化と家族の絆が強いアルゼンチン。経済的には不安定ながらも生活の楽しみを大切にする。",
+    happiness:{物質的豊かさ:45,精神的豊かさ:68,人とのつながり:82,自由:62,安心・安全:45},
+    core:"家族・情熱・音楽",
+    quotes:[{text:"各国の価値観や暮らしぶりを想像してみるのも楽しいです。",src:"書評"}]
+  },
+  { name:"ブラジル", flag:"🇧🇷", region:"南アメリカ", color:"#639922",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","都市部または農村"],["収入","中間層"]],
+    desc:"多様な人種・文化が混ざり合うブラジル。格差は大きいが、祭りと家族の絆が生きる力になっている。",
+    happiness:{物質的豊かさ:42,精神的豊かさ:72,人とのつながり:88,自由:65,安心・安全:40},
+    core:"共に祝い、共に生きること",
+    quotes:[{text:"世界を知る = 自分を知る。",src:"ChatGPTとの会話メモ"}]
+  },
+  { name:"ハイチ", flag:"🇭🇹", region:"カリブ海", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","非常に少ない"],["住居","簡素な小屋"],["収入","非常に低い"]],
+    desc:"西半球で最も貧しい国のひとつ。それでも家族のつながりと信仰が生活を支えている。",
+    happiness:{物質的豊かさ:8,精神的豊かさ:55,人とのつながり:85,自由:40,安心・安全:20},
+    core:"信仰・コミュニティ",
+    quotes:[{text:"生きていることが成功の証というグアテマラは驚くほど物が少ない。",src:"TOTO出版（隣国比較）"}]
+  },
+  { name:"キューバ", flag:"🇨🇺", region:"カリブ海", color:"#BA7517",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少ない（国家管理経済）"],["住居","古い建物"],["収入","低い（平均的）"]],
+    desc:"社会主義体制下のキューバ。物は少ないが教育・医療水準は高く、音楽・踊りが日常にある。",
+    happiness:{物質的豊かさ:22,精神的豊かさ:70,人とのつながり:85,自由:35,安心・安全:60},
+    core:"音楽・連帯・プライド",
+    quotes:[{text:"物のあるなし、多い少ないと、幸福は関係が無いだろう。",src:"読者レビュー（紀伊國屋書店）"}]
+  },
+  { name:"グアテマラ", flag:"🇬🇹", region:"中央アメリカ", color:"#1D9E75",
+    stats:[["家族名","記載あり"],["持ち物の特徴","驚くほど少ない"],["住居","農村の簡素な家"],["収入","非常に低い"]],
+    desc:"「生きていることが成功の印」という言葉が印象的。物が少なくても尊厳を持って生きる姿。",
+    happiness:{物質的豊かさ:5,精神的豊かさ:78,人とのつながり:90,自由:55,安心・安全:30},
+    core:"生きていること自体が幸せ",
+    quotes:[{text:"生きていることが成功の印というグアテマラは驚くほど物が少ない。",src:"TOTO出版"}]
+  },
+  { name:"メキシコ", flag:"🇲🇽", region:"北中米", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","一般住宅"],["収入","中間層"]],
+    desc:"大家族文化と豊かな食・祭りの文化を持つ。物質的な豊かさよりも関係性を大切にする。",
+    happiness:{物質的豊かさ:40,精神的豊かさ:70,人とのつながり:88,自由:58,安心・安全:45},
+    core:"家族・祭り・食",
+    quotes:[{text:"各国の価値観や暮らしぶりを想像してみるのも楽しいです。",src:"書評"}]
+  },
+  { name:"西サモア", flag:"🇼🇸", region:"太平洋", color:"#1D9E75",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少ない"],["住居","伝統的な家屋"],["収入","低い"]],
+    desc:"太平洋の島国。自然との共存と共同体の生活。物は少ないが豊かな自然と人との絆がある。",
+    happiness:{物質的豊かさ:15,精神的豊かさ:80,人とのつながり:92,自由:70,安心・安全:65},
+    core:"自然・共同体・のんびり生きること",
+    quotes:[{text:"アジアや自然な暮らしも素敵。",src:"読者レビュー（HMV Books）"}]
+  },
+  { name:"ベトナム", flag:"🇻🇳", region:"東南アジア", color:"#639922",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少〜中"],["住居","農村または都市部"],["収入","低〜中"]],
+    desc:"戦後の復興期のベトナム。勤勉な家族と強い絆。物は多くないが向上への意欲がある。",
+    happiness:{物質的豊かさ:25,精神的豊かさ:65,人とのつながり:85,自由:48,安心・安全:55},
+    core:"家族の絆・将来への希望",
+    quotes:[{text:"住まい、モノ、家族、暮らし。地球のリアルな「今」がわかる。",src:"TOTO出版"}]
+  },
+  { name:"タイ", flag:"🇹🇭", region:"東南アジア", color:"#BA7517",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","一般住宅"],["収入","中間層"]],
+    desc:"仏教の精神が生活に根付いているタイ。穏やかな暮らしと笑顔が特徴的。",
+    happiness:{物質的豊かさ:42,精神的豊かさ:78,人とのつながり:80,自由:65,安心・安全:62},
+    core:"仏教・笑顔・今を生きる",
+    quotes:[{text:"テレビも飛行機も見たことがなくても仏に守られているかのように静かに暮らすブータン（近国比較）。",src:"TOTO出版"}]
+  },
+  { name:"インド", flag:"🇮🇳", region:"南アジア", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少〜中"],["住居","多様（農村〜都市）"],["収入","低〜中"]],
+    desc:"「2週間食べられなくても全て神様が決めること」という言葉が印象的。信仰が不安を受け入れる力になっている。",
+    happiness:{物質的豊かさ:20,精神的豊かさ:72,人とのつながり:85,自由:50,安心・安全:40},
+    core:"信仰・カルマ・家族",
+    quotes:[{text:"２週間も食べられなくてもすべて神様が決めることというインド。",src:"TOTO出版"}]
+  },
+  { name:"ブータン", flag:"🇧🇹", region:"南アジア", color:"#1D9E75",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少ない"],["住居","伝統的な建物"],["収入","低い（平均寿命40代）"]],
+    desc:"「幸せの国」と言われるブータン。テレビも飛行機も見たことがないが仏に守られたように静かに暮らす。ただし平均寿命は40代と短い。",
+    happiness:{物質的豊かさ:15,精神的豊かさ:88,人とのつながり:85,自由:60,安心・安全:55},
+    core:"仏教・自然・精神的充足",
+    quotes:[{text:"テレビも飛行機も見たことがなくても仏に守られているかのように静かに暮らすブータン。",src:"TOTO出版"}]
+  },
+  { name:"ウズベキスタン", flag:"🇺🇿", region:"中央アジア", color:"#BA7517",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","伝統的な中庭のある家"],["収入","中間層"]],
+    desc:"シルクロードの伝統を受け継ぐ中央アジアの国。大家族と客をもてなす文化が根付いている。",
+    happiness:{物質的豊かさ:35,精神的豊かさ:65,人とのつながり:88,自由:40,安心・安全:55},
+    core:"おもてなし・家族・伝統",
+    quotes:[{text:"各国の価値観や暮らしぶりを想像してみるのも楽しいです。",src:"書評"}]
+  },
+  { name:"モンゴル", flag:"🇲🇳", region:"東アジア・中央", color:"#888780",
+    stats:[["家族名","記載あり"],["持ち物の特徴","少ない（遊牧民的）"],["住居","ゲル（移動式住居）"],["収入","低い"]],
+    desc:"ゲルで暮らす遊牧の家族。草原と馬とともに生きる。持ち物は少ないが大地と空が「家」。",
+    happiness:{物質的豊かさ:18,精神的豊かさ:75,人とのつながり:80,自由:85,安心・安全:50},
+    core:"大自然・遊牧の自由",
+    quotes:[{text:"トイレが草原という…個人的には、トイレの違いが面白い。",src:"読者レビュー（ブックオフ）"}]
+  },
+  { name:"中国", flag:"🇨🇳", region:"東アジア", color:"#D85A30",
+    stats:[["家族名","記載あり"],["持ち物の特徴","中程度"],["住居","都市または農村"],["収入","中間層"]],
+    desc:"急速な近代化の波の中にある1990年代の中国家族。伝統と変化の狭間にいる。",
+    happiness:{物質的豊かさ:38,精神的豊かさ:58,人とのつながり:72,自由:38,安心・安全:55},
+    core:"家族の繁栄・将来の安定",
+    quotes:[{text:"世界を知る = 自分を知る。",src:"ChatGPTとの会話メモ"}]
+  },
+  { name:"日本", flag:"🇯🇵", region:"東アジア", color:"#533AB7",
+    stats:[["家族名","ウキタ家"],["持ち物の特徴","30カ国中最もごちゃごちゃ"],["住居","東京郊外の2階建て130㎡"],["収入","高い"]],
+    desc:"電化製品や雑多な物が溢れる日本のウキタ家。30カ国中で物が最も多く、最もごちゃごちゃした印象。しかしそれが幸せか？",
+    happiness:{物質的豊かさ:92,精神的豊かさ:48,人とのつながり:45,自由:62,安心・安全:80},
+    core:"仕事・安定・便利さ",
+    quotes:[
+      {text:"物が溢れる日本のウキタ家には電化製品や雑多な物が溢れている…30か国のなかで一番ごちゃごちゃした印象です。",src:"TOTO出版・書評"},
+      {text:"ものが少ないけれど幸せそうな笑顔で写っている世界の国々の家族を見ると、もの多さと幸せは必ずしも比例しない。",src:"書評（neie.jp）"}
+    ]
+  }
+];
+
+let currentIdx = 0;
+const barColors = {
+  "物質的豊かさ":"#185FA5",
+  "精神的豊かさ":"#1D9E75",
+  "人とのつながり":"#D85A30",
+  "自由":"#BA7517",
+  "安心・安全":"#533AB7"
+};
+
+function renderBtns() {
+  const wrap = document.getElementById('countryBtns');
+  countries.forEach((c,i) => {
+    const b = document.createElement('button');
+    b.className = 'country-btn' + (i===0?' active':'');
+    b.textContent = c.flag+' '+c.name;
+    b.onclick = () => selectCountry(i);
+    wrap.appendChild(b);
+  });
+}
+
+function selectCountry(idx) {
+  currentIdx = idx;
+  document.querySelectorAll('.country-btn').forEach((b,i)=>b.classList.toggle('active',i===idx));
+  const c = countries[idx];
+  document.getElementById('cflag').textContent = c.flag;
+  document.getElementById('cname').textContent = c.name;
+  document.getElementById('cregion').textContent = c.region;
+
+  // profile
+  document.getElementById('profileStats').innerHTML = c.stats.map(s=>
+    `<div class="stat-row"><span class="stat-label">${s[0]}</span><span class="stat-val">${s[1]}</span></div>`
+  ).join('');
+  document.getElementById('profileDesc').textContent = c.desc;
+
+  // happiness
+  const axes = Object.keys(c.happiness);
+  document.getElementById('happinessBars').innerHTML = axes.map(k=>`
+    <div class="hbar-row">
+      <div class="hbar-label">${k} <span>${c.happiness[k]}</span></div>
+      <div class="hbar-track"><div class="hbar-fill" style="width:${c.happiness[k]}%;background:${barColors[k]};"></div></div>
+    </div>
+  `).join('');
+  document.getElementById('happinessCore').textContent = c.core;
+
+  // quotes
+  document.getElementById('quoteContent').innerHTML = c.quotes.map(q=>`
+    <div class="quote-block">${q.text}<div class="quote-source">出典：${q.src}</div></div>
+  `).join('');
+}
+
+function showTab(name) {
+  ['profile','happiness','quote'].forEach(t=>{
+    document.getElementById('tab-'+t).style.display = t===name?'':'none';
+  });
+  document.querySelectorAll('.tab-btn').forEach((b,i)=>{
+    b.classList.toggle('active',['profile','happiness','quote'][i]===name);
+  });
+}
+
+function buildCompareChart() {
+  const labels = countries.map(c=>c.name);
+  const matData = countries.map(c=>c.happiness["物質的豊かさ"]);
+  const spirData = countries.map(c=>c.happiness["精神的豊かさ"]);
+  const ctx = document.getElementById('compareChart').getContext('2d');
+  new Chart(ctx, {
+    type: 'scatter',
+    data: {
+      datasets: countries.map(c=>({
+        label: c.name,
+        data:[{x:c.happiness["物質的豊かさ"], y:c.happiness["精神的豊かさ"]}],
+        backgroundColor: c.color+'99',
+        borderColor: c.color,
+        pointRadius: Math.round(c.happiness["人とのつながり"]/10)+5,
+        pointHoverRadius: Math.round(c.happiness["人とのつながり"]/10)+7,
+      }))
+    },
+    options: {
+      responsive:true, maintainAspectRatio:false,
+      plugins:{
+        legend:{display:false},
+        tooltip:{
+          callbacks:{
+            label: ctx => `${ctx.dataset.label}　物質:${ctx.parsed.x}　精神:${ctx.parsed.y}`
+          }
+        }
+      },
+      scales:{
+        x:{title:{display:true,text:'物質的豊かさ →'},min:0,max:100,grid:{color:'rgba(0,0,0,0.06)'}},
+        y:{title:{display:true,text:'精神的豊かさ →'},min:0,max:100,grid:{color:'rgba(0,0,0,0.06)'}}
+      }
+    }
+  });
+}
+
+function buildTable() {
+  const axes = ["物質的豊かさ","精神的豊かさ","人とのつながり","自由","安心・安全"];
+  const t = document.getElementById('compareTable');
+  t.innerHTML = `<thead><tr>
+    <th>国</th>
+    ${axes.map(a=>`<th>${a}</th>`).join('')}
+    <th>幸せの中心</th>
+  </tr></thead>
+  <tbody>${countries.map(c=>`<tr>
+    <td><span class="dot" style="background:${c.color}"></span>${c.flag} ${c.name}</td>
+    ${axes.map(a=>`<td style="font-weight:500;color:${barColors[a]}">${c.happiness[a]}</td>`).join('')}
+    <td style="font-size:12px;color:var(--text2);">${c.core}</td>
+  </tr>`).join('')}</tbody>`;
+}
+
+renderBtns();
+selectCountry(0);
+buildCompareChart();
+buildTable();
+</script>
+
+
+</body></html>
